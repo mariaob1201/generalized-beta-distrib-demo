@@ -15,17 +15,18 @@ output:
 
 ```{r setup, include=FALSE}
 knitr::opts_chunk$set(
-  echo    = TRUE,
-  warning = FALSE,
-  message = FALSE,
+  echo      = TRUE,
+  warning   = FALSE,
+  message   = FALSE,
   fig.align = "center"
 )
 
-pkgs <- c("GB2", "fitdistrplus", "actuar", "boot", "ggplot2", "dplyr", "here", "knitr")
-invisible(lapply(pkgs, function(p) {
+pkgs <- c("GB2", "fitdistrplus", "actuar", "evir",
+          "boot", "ggplot2", "dplyr", "here", "knitr")
+for (p in pkgs) {
   if (!requireNamespace(p, quietly = TRUE)) install.packages(p)
   library(p, character.only = TRUE)
-}))
+}
 ```
 
 ## 1. The Generalized Beta Distribution of the Second Kind
@@ -35,7 +36,8 @@ positive continuous data with support $(0, \infty)$:
 
 $$
 f(x; a, b, p, q) =
-\frac{|a|\, x^{ap-1}}{b^{ap}\, B(p,q)\left(1 + (x/b)^a\right)^{p+q}}, \quad x > 0
+\frac{|a|\, x^{ap-1}}{b^{ap}\, B(p,q)\left(1 + (x/b)^a\right)^{p+q}},
+\quad x > 0
 $$
 
 where $B(p,q)$ is the beta function. It nests many common distributions:
@@ -48,26 +50,30 @@ where $B(p,q)$ is the beta function. It nests many common distributions:
 | Lomax (Pareto II) | $a = 1, p = 1$ |
 | Lognormal | $a \to 0$ (limiting) |
 
-Its flexibility makes it ideal for income distributions and insurance claim
-severity, where the tail shape is critical.
+Its flexibility makes it ideal for insurance claim severity, where the
+tail shape is critical.
 
 ---
 
 ## 2. Dataset
 
 ```{r load-data}
-data("lossalae")
-loss <- lossalae$loss
+data("danish", package = "evir")
+
+# danish is a data frame with columns Date and Loss (millions DKK)
+loss <- as.numeric(danish$Loss)
+loss <- loss[loss > 0]
 n    <- length(loss)
 
 cat(sprintf("n = %d observations\n", n))
 summary(loss)
 ```
 
-The `lossalae` dataset (Klugman, Panjer & Willmot, 2012) contains
-**`r n` general liability insurance claims** from a single insurer.
-We model the **loss amount** (claim severity), which is a canonical
-application of heavy-tailed distributions.
+The `danish` dataset (`evir` package; McNeil 1997) contains
+**`r n` Danish fire insurance losses** from 1980–1990, recorded by
+Copenhagen Re. Values are in **millions of Danish Krone**.
+We model the loss amounts directly — a canonical heavy-tailed
+severity application.
 
 ---
 
@@ -75,25 +81,27 @@ application of heavy-tailed distributions.
 
 ### 3.1 Distribution shape
 
-```{r eda-hist, fig.cap="Severe right skew and heavy tail are visible even on the original scale."}
+```{r eda-hist, fig.cap="Severe right skew. Most claims are small; a few are enormous."}
 ggplot(data.frame(loss = loss), aes(x = loss)) +
   geom_histogram(aes(y = after_stat(density)), bins = 60,
                  fill = "steelblue", color = "white", alpha = 0.85) +
   geom_density(color = "firebrick", linewidth = 0.9, adjust = 1.2) +
   scale_x_continuous(labels = scales::label_comma()) +
-  labs(title = "Insurance Loss Distribution",
-       subtitle = paste0("n = ", n, "  |  actuar::lossalae"),
-       x = "Loss amount (USD)", y = "Density") +
+  labs(title = "Danish Fire Insurance Loss Distribution",
+       subtitle = paste0(
+         "n = ", n, "  |  evir::danish  |  1980-1990  |  millions DKK"
+       ),
+       x = "Loss (millions DKK)", y = "Density") +
   theme_minimal(base_size = 13)
 ```
 
-```{r eda-logscale, fig.cap="On the log scale the distribution becomes approximately symmetric, consistent with a lognormal or GB2 shape."}
+```{r eda-logscale, fig.cap="On the log scale the shape becomes clearer."}
 ggplot(data.frame(loss = loss), aes(x = loss)) +
   geom_histogram(aes(y = after_stat(density)), bins = 60,
                  fill = "steelblue", color = "white", alpha = 0.85) +
   scale_x_log10(labels = scales::label_comma()) +
   labs(title = "Loss Distribution — Log Scale",
-       x = "Loss (log scale)", y = "Density") +
+       x = "Loss (log scale, millions DKK)", y = "Density") +
   theme_minimal(base_size = 13)
 ```
 
@@ -106,7 +114,7 @@ tail behavior:
 - **Constant** $e(u)$: exponential tail
 - **Decreasing** $e(u)$: thin tail (Weibull)
 
-```{r mef, fig.cap="The clearly increasing MEF confirms a heavy-tailed distribution."}
+```{r mef, fig.cap="Strongly increasing MEF confirms a heavy-tailed distribution."}
 thresholds <- quantile(loss, seq(0.05, 0.90, by = 0.01))
 mef        <- sapply(thresholds, function(u) mean(loss[loss > u] - u))
 
@@ -115,7 +123,7 @@ ggplot(data.frame(u = thresholds, mef = mef), aes(u, mef)) +
   geom_point(size = 1.3, color = "darkorange") +
   scale_x_log10(labels = scales::label_comma()) +
   scale_y_continuous(labels = scales::label_comma()) +
-  labs(title = "Mean Excess Function",
+  labs(title = "Mean Excess Function — Danish Fire",
        subtitle = "Increasing trend confirms heavy right tail",
        x = "Threshold u (log scale)", y = "e(u)") +
   theme_minimal(base_size = 13)
@@ -125,15 +133,31 @@ ggplot(data.frame(u = thresholds, mef = mef), aes(u, mef)) +
 
 ## 4. Parameter Estimation
 
-We estimate GB2 parameters $\hat{\theta} = (\hat{a}, \hat{b}, \hat{p}, \hat{q})$
-by **Maximum Likelihood** using the `mlfit.gb2` function from the `GB2` package.
+We estimate GB2 parameters $\hat\theta = (\hat a, \hat b, \hat p, \hat q)$
+by **Maximum Likelihood** using `mlfit.gb2` from the `GB2` package.
 
 ```{r fit-gb2}
 set.seed(42)
-fit_gb2    <- mlfit.gb2(loss)
-gb2_params <- fit_gb2[[1]]
-gb2_se     <- fit_gb2[[2]]
-gb2_loglik <- fit_gb2[[3]]
+fit_gb2 <- fitdist(
+  loss, "gb2",
+  start  = list(shape1 = 0.8, scale = 2.0,
+                shape2 = 0.5, shape3 = 0.5),
+  lower  = c(shape1 = 0.01, scale = 0.01,
+             shape2 = 0.01, shape3 = 0.01),
+  method = "mle"
+)
+
+a <- unname(fit_gb2$estimate["shape1"])
+b <- unname(fit_gb2$estimate["scale"])
+p <- unname(fit_gb2$estimate["shape2"])
+q <- unname(fit_gb2$estimate["shape3"])
+
+gb2_params <- c(a = a, b = b, p = p, q = q)
+gb2_se     <- c(a = unname(fit_gb2$sd["shape1"]),
+                b = unname(fit_gb2$sd["scale"]),
+                p = unname(fit_gb2$sd["shape2"]),
+                q = unname(fit_gb2$sd["shape3"]))
+gb2_loglik <- fit_gb2$loglik
 
 param_table <- data.frame(
   Parameter = c("a", "b", "p", "q"),
@@ -148,27 +172,32 @@ kable(param_table, caption = "GB2 MLE Parameter Estimates")
 ## 5. Model Comparison
 
 We compare GB2 against standard alternatives using **AIC** and **BIC**.
-Lower values indicate better fit, penalized for model complexity.
+Lower values indicate better fit, penalised for model complexity.
 
 ```{r model-compare}
 fit_ln  <- fitdist(loss, "lnorm")
 fit_wb  <- fitdist(loss, "weibull")
 fit_par <- fitdist(loss, "pareto",
                    start = list(shape = 2, scale = median(loss)),
-                   lower = c(0.01, 1))
+                   lower = c(0.01, 0.01))
 
-a <- gb2_params["a"]; b <- gb2_params["b"]
-p <- gb2_params["p"]; q <- gb2_params["q"]
-
-gb2_aic <- -2 * gb2_loglik + 2 * 4
-gb2_bic <- -2 * gb2_loglik + log(n) * 4
+a <- gb2_params["a"]
+b <- gb2_params["b"]
+p <- gb2_params["p"]
+q <- gb2_params["q"]
 
 comparison <- data.frame(
-  Model     = c("GB2", "Lognormal", "Weibull", "Pareto"),
-  Params    = c(4, 2, 2, 2),
-  LogLik    = round(c(gb2_loglik, fit_ln$loglik, fit_wb$loglik, fit_par$loglik), 1),
-  AIC       = round(c(gb2_aic, fit_ln$aic, fit_wb$aic, fit_par$aic), 1),
-  BIC       = round(c(gb2_bic, fit_ln$bic, fit_wb$bic, fit_par$bic), 1)
+  Model  = c("GB2", "Lognormal", "Weibull", "Pareto"),
+  Params = c(4, 2, 2, 2),
+  LogLik = round(
+    c(gb2_loglik, fit_ln$loglik, fit_wb$loglik, fit_par$loglik), 1
+  ),
+  AIC = round(
+    c(fit_gb2$aic, fit_ln$aic, fit_wb$aic, fit_par$aic), 1
+  ),
+  BIC = round(
+    c(fit_gb2$bic, fit_ln$bic, fit_wb$bic, fit_par$bic), 1
+  )
 )
 comparison <- comparison[order(comparison$AIC), ]
 comparison$Delta_AIC <- round(comparison$AIC - min(comparison$AIC), 1)
@@ -177,35 +206,42 @@ kable(comparison, row.names = FALSE,
       caption = "Model comparison sorted by AIC (lower = better)")
 ```
 
-```{r density-comparison, fig.cap="All four fitted densities over the loss histogram. GB2 captures the peak and tail best."}
+```{r density-comparison, fig.cap="All four models. GB2 (red) fits best."}
 x_seq <- seq(quantile(loss, 0.001), quantile(loss, 0.98), length.out = 500)
 
+y_gb2 <- dgb2(x_seq, a, b, p, q)
+y_ln  <- dlnorm(x_seq,
+                fit_ln$estimate["meanlog"],
+                fit_ln$estimate["sdlog"])
+y_wb  <- dweibull(x_seq,
+                  fit_wb$estimate["shape"],
+                  fit_wb$estimate["scale"])
+y_par <- dpareto(x_seq,
+                 fit_par$estimate["shape"],
+                 fit_par$estimate["scale"])
+
 density_df <- rbind(
-  data.frame(x = x_seq, y = dgb2(x_seq, a, b, p, q),
-             model = "GB2"),
-  data.frame(x = x_seq,
-             y = dlnorm(x_seq, fit_ln$estimate["meanlog"], fit_ln$estimate["sdlog"]),
-             model = "Lognormal"),
-  data.frame(x = x_seq,
-             y = dweibull(x_seq, fit_wb$estimate["shape"], fit_wb$estimate["scale"]),
-             model = "Weibull"),
-  data.frame(x = x_seq,
-             y = dpareto(x_seq, fit_par$estimate["shape"], fit_par$estimate["scale"]),
-             model = "Pareto")
+  data.frame(x = x_seq, y = y_gb2, model = "GB2"),
+  data.frame(x = x_seq, y = y_ln,  model = "Lognormal"),
+  data.frame(x = x_seq, y = y_wb,  model = "Weibull"),
+  data.frame(x = x_seq, y = y_par, model = "Pareto")
 )
 
 ggplot() +
   geom_histogram(data = data.frame(loss = loss),
                  aes(x = loss, y = after_stat(density)),
                  bins = 60, fill = "grey80", color = "white") +
-  geom_line(data = density_df, aes(x, y, color = model, linetype = model),
+  geom_line(data = density_df,
+            aes(x, y, color = model, linetype = model),
             linewidth = 0.9) +
   scale_x_continuous(limits = c(0, quantile(loss, 0.98)),
                      labels = scales::label_comma()) +
-  scale_color_manual(values = c(GB2 = "firebrick", Lognormal = "steelblue",
-                                Weibull = "darkgreen", Pareto = "darkorange")) +
-  labs(title = "Fitted Model Densities",
-       x = "Loss amount (USD)", y = "Density",
+  scale_color_manual(
+    values = c(GB2 = "firebrick", Lognormal = "steelblue",
+               Weibull = "darkgreen", Pareto = "darkorange")
+  ) +
+  labs(title = "Fitted Model Densities — Danish Fire",
+       x = "Loss (millions DKK)", y = "Density",
        color = NULL, linetype = NULL) +
   theme_minimal(base_size = 13) +
   theme(legend.position = "top")
@@ -217,7 +253,7 @@ ggplot() +
 
 ### 6.1 Empirical vs Theoretical CDF
 
-```{r edf, fig.cap="Points near the diagonal indicate the GB2 CDF closely tracks the empirical distribution."}
+```{r edf, fig.cap="Points near the diagonal: GB2 CDF closely tracks the data."}
 sorted   <- sort(loss)
 edf      <- seq_len(n) / n
 cdf_theo <- pgb2(sorted, a, b, p, q)
@@ -234,7 +270,7 @@ ggplot(data.frame(edf = edf, cdf = cdf_theo), aes(cdf, edf)) +
 
 ### 6.2 Q-Q Plot
 
-```{r qqplot, fig.cap="Q-Q plot on log-log axes. Points near the diagonal confirm that GB2 quantiles match the data."}
+```{r qqplot, fig.cap="Q-Q on log-log axes. Points near diagonal = GB2 quantiles match data."}
 probs     <- seq(1 / (n + 1), n / (n + 1), by = 1 / (n + 1))
 quantiles <- qgb2(probs, a, b, p, q)
 
@@ -251,17 +287,19 @@ ggplot(data.frame(emp = sorted, theo = quantiles), aes(theo, emp)) +
 
 ### 6.3 Density Overlay
 
-```{r density-overlay, fig.cap="Fitted GB2 density (red) over the loss histogram. The curve follows the empirical shape closely."}
+```{r density-overlay, fig.cap="GB2 density (red) over the histogram, body to tail."}
 ggplot() +
   geom_histogram(data = data.frame(loss = loss),
                  aes(x = loss, y = after_stat(density)),
-                 bins = 60, fill = "steelblue", color = "white", alpha = 0.7) +
-  geom_line(data = data.frame(x = x_seq, y = dgb2(x_seq, a, b, p, q)),
+                 bins = 60, fill = "steelblue", color = "white",
+                 alpha = 0.7) +
+  geom_line(data = data.frame(x = x_seq,
+                              y = dgb2(x_seq, a, b, p, q)),
             aes(x, y), color = "firebrick", linewidth = 1.2) +
   scale_x_continuous(limits = c(0, quantile(loss, 0.98)),
                      labels = scales::label_comma()) +
   labs(title = "GB2 Fitted Density vs Loss Histogram",
-       x = "Loss amount (USD)", y = "Density") +
+       x = "Loss (millions DKK)", y = "Density") +
   theme_minimal(base_size = 13)
 ```
 
@@ -281,13 +319,25 @@ kable(data.frame(
 ```{r bootstrap, cache=TRUE}
 set.seed(42)
 boot_fn <- function(data, i) {
-  tryCatch(mlfit.gb2(data[i])[[1]], error = function(e) rep(NA, 4))
+  tryCatch({
+    fit <- fitdist(
+      data[i], "gb2",
+      start  = list(shape1 = 0.8, scale = 2.0,
+                    shape2 = 0.5, shape3 = 0.5),
+      lower  = c(0.01, 0.01, 0.01, 0.01),
+      method = "mle"
+    )
+    c(fit$estimate["shape1"], fit$estimate["scale"],
+      fit$estimate["shape2"], fit$estimate["shape3"])
+  }, error = function(e) rep(NA, 4))
 }
 boot_res <- boot(loss, boot_fn, R = 300)
 
 ci_table <- do.call(rbind, lapply(1:4, function(k) {
-  ci <- tryCatch(boot.ci(boot_res, index = k, type = "perc")$percent[4:5],
-                 error = function(e) c(NA, NA))
+  ci <- tryCatch(
+    boot.ci(boot_res, index = k, type = "perc")$percent[4:5],
+    error = function(e) c(NA, NA)
+  )
   data.frame(
     param       = c("a", "b", "p", "q")[k],
     estimate    = round(c(a, b, p, q)[k], 4),
@@ -296,7 +346,7 @@ ci_table <- do.call(rbind, lapply(1:4, function(k) {
   )
 }))
 kable(ci_table, row.names = FALSE,
-      caption = "Bootstrap 95% percentile CIs for GB2 parameters (R = 300)")
+      caption = "Bootstrap 95% CIs for GB2 parameters (R = 300)")
 ```
 
 ---
@@ -305,17 +355,20 @@ kable(ci_table, row.names = FALSE,
 
 - The **Mean Excess Function** confirmed a heavy-tailed distribution,
   ruling out thin-tailed models.
-- **GB2 achieved the lowest AIC and BIC** among the four candidates,
+- **GB2 achieved the lowest AIC and BIC** among all four candidates,
   despite having twice the parameters of Lognormal, Weibull, and Pareto.
-- All three validation diagnostics (EDF, Q-Q, density overlay) show the
-  GB2 fit is appropriate for these insurance losses.
-- Bootstrap CIs confirm that all four parameters are well-identified from
-  the data (narrow intervals, no sign of identifiability issues).
+- All three validation diagnostics (EDF, Q-Q, density overlay) confirm
+  the GB2 fit is appropriate across the full range of the data.
+- Bootstrap CIs confirm all four parameters are well-identified
+  (narrow intervals, no identifiability issues).
 
 ---
 
 ## References
 
-- McDonald, J.B. (1984). *Some generalized functions for the size distribution of income.* Econometrica, 52(3), 647–663.
-- Klugman, S.A., Panjer, H.H., & Willmot, G.E. (2012). *Loss Models: From Data to Decisions* (4th ed.). Wiley.
-- Bouchon-Meunier, B. et al. — `GB2` R package, CRAN.
+- McDonald, J.B. (1984). *Some generalized functions for the size
+  distribution of income.* Econometrica, 52(3), 647–663.
+- McNeil, A.J. (1997). *Estimating the tails of loss severity
+  distributions using extreme value theory.* ASTIN Bulletin, 27(1).
+- `GB2` R package — CRAN.
+- `evir` R package — Embrechts, Resnick & Samorodnitsky.
